@@ -2325,3 +2325,175 @@ exports.bulkUpdateProductCategory = async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 };
+
+// ---------------------------------------------------------------------------
+// Bulk size update by category hierarchy
+//
+// This is intentionally a separate endpoint from the bulk category editor and
+// from the single-product update: it only ever writes the `sizes` array, so no
+// price / stock / imagery / category data can be touched by accident.
+// ---------------------------------------------------------------------------
+
+const MAX_BULK_SIZE_PRODUCTS = 10000;
+const MAX_BULK_SIZE_OPTIONS = 50;
+
+// The hierarchy filter mirrors getAllProduct's "most specific level wins"
+// rule, so the preview count and the eventual write target the same products.
+const buildBulkSizeFilter = ({
+  categoryId,
+  subCategoryId,
+  nestedSubCategoryId,
+}) => {
+  const nested = normalizeBulkParam(nestedSubCategoryId);
+  const sub = normalizeBulkParam(subCategoryId);
+  const category = normalizeBulkParam(categoryId);
+
+  if (nested) return { nestedSubCategory: nested };
+  if (sub) return { subCategory: sub };
+  if (category) return { category };
+  return null;
+};
+
+// Validate the whole request once, for both the preview and the write. The
+// category chain checks are reused from the bulk category editor; only the
+// checks matter here, never the `set` it builds for reassigning products.
+const resolveBulkSizeTarget = async ({
+  categoryId,
+  subCategoryId,
+  nestedSubCategoryId,
+  sizes,
+  mode,
+}) => {
+  const normalizedSizes = parseSizes({ sizes });
+  if (normalizedSizes.length === 0) {
+    return { error: "At least one size is required" };
+  }
+  if (normalizedSizes.length > MAX_BULK_SIZE_OPTIONS) {
+    return {
+      error: `Too many sizes. The limit is ${MAX_BULK_SIZE_OPTIONS} per update.`,
+    };
+  }
+
+  const chain = await resolveCategoryTarget({
+    categoryId,
+    subCategoryId,
+    nestedSubCategoryId,
+  });
+  if (chain.error) return { error: chain.error };
+
+  const filter = buildBulkSizeFilter({
+    categoryId,
+    subCategoryId,
+    nestedSubCategoryId,
+  });
+  if (!filter) {
+    return {
+      error:
+        "At least one of categoryId, subCategoryId or nestedSubCategoryId is required",
+    };
+  }
+
+  return {
+    filter,
+    sizes: normalizedSizes,
+    mode: mode === "add" ? "add" : "replace",
+    hierarchy: {
+      categoryId: chain.categoryId,
+      subCategoryId: chain.subCategoryId,
+      nestedSubCategoryId: chain.nestedSubCategoryId,
+    },
+  };
+};
+
+// Body:
+//   categoryId / subCategoryId / nestedSubCategoryId — at least one required
+//   sizes[]          — the size options to write (strings or numbers)
+//   mode             — "replace" (default) or "add" (keeps existing sizes)
+//   preview          — when true, only count matches; no write is performed
+//
+// Only the `sizes` field is written. No category, price, stock or image field
+// is part of this update, which keeps it isolated from every other feature.
+exports.bulkUpdateProductSizes = async (req, res) => {
+  try {
+    const {
+      categoryId,
+      subCategoryId,
+      nestedSubCategoryId,
+      sizes,
+      mode,
+      preview,
+    } = req.body || {};
+
+    const target = await resolveBulkSizeTarget({
+      categoryId,
+      subCategoryId,
+      nestedSubCategoryId,
+      sizes,
+      mode,
+    });
+    if (target.error) {
+      return res.status(400).json({ error: target.error });
+    }
+
+    const matched = await Product.countDocuments(target.filter);
+
+    if (preview === true) {
+      return res.status(200).json({
+        success: true,
+        preview: true,
+        matchedCount: matched,
+        sizes: target.sizes,
+        mode: target.mode,
+        hierarchy: target.hierarchy,
+        message:
+          matched === 0
+            ? "No products match this selection."
+            : `${matched} product(s) match this selection.`,
+      });
+    }
+
+    if (matched === 0) {
+      return res.status(200).json({
+        success: true,
+        matchedCount: 0,
+        modifiedCount: 0,
+        sizes: target.sizes,
+        mode: target.mode,
+        hierarchy: target.hierarchy,
+        message: "No products matched. Nothing was updated.",
+      });
+    }
+
+    // An unbounded hierarchy write is almost always a mis-click. Preview is
+    // still allowed above this number so the admin can see why they must
+    // narrow the selection.
+    if (matched > MAX_BULK_SIZE_PRODUCTS) {
+      return res.status(400).json({
+        error: `That selection matches ${matched} products. Narrow the hierarchy to ${MAX_BULK_SIZE_PRODUCTS} or fewer.`,
+      });
+    }
+
+    const update =
+      target.mode === "add"
+        ? { $addToSet: { sizes: { $each: target.sizes } } }
+        : { $set: { sizes: target.sizes } };
+
+    const result = await Product.updateMany(target.filter, update);
+
+    res.status(200).json({
+      success: true,
+      matchedCount: result.matchedCount,
+      modifiedCount: result.modifiedCount,
+      sizes: target.sizes,
+      mode: target.mode,
+      hierarchy: target.hierarchy,
+      message:
+        result.modifiedCount > 0
+          ? `Successfully updated sizes for ${result.modifiedCount} product(s)`
+          : "The selected products already had those sizes",
+    });
+  } catch (error) {
+    console.error("Error bulk updating product sizes:", error);
+    res.status(500).json({ error: error.message });
+  }
+};

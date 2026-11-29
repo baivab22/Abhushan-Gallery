@@ -162,6 +162,7 @@ const {
   removeFromHotSelling,
   bulkUpdateHotSelling,
   bulkUpdateProductCategory,
+  bulkUpdateProductSizes,
 } = require("../controllers/product.controller");
 
 // =====================================
@@ -175,6 +176,9 @@ router.route("/product/new").post(cpUploadProductVideo, optimizeUploadedImages, 
 // declaration order, so a param route registered first would swallow the
 // literal "bulk-category" segment and try to look up a product by that name.
 router.patch("/product/bulk-category", bulkUpdateProductCategory);
+// Same declaration-order reason as above: keep "bulk-size" out of the
+// :productId route. This endpoint writes only the product `sizes` array.
+router.patch("/product/bulk-size", bulkUpdateProductSizes);
 router.patch("/product/:productId", cpUploadProductVideo, optimizeUploadedImages, updateProduct);
 router.delete("/product/:productId", deleteProduct);
 router.get("/product/:productId", getProductDetailsById);
