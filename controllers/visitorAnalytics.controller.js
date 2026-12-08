@@ -78,33 +78,22 @@ exports.getVisitorAnalytics = async (req, res) => {
   const format = BUCKET_FORMAT[config.bucket];
 
   try {
-    const [summary] = await VisitorEvent.aggregate([
+    const [pageViewSummary] = await VisitorEvent.aggregate([
       {$match: match},
-      {
-        $group: {
-          _id: null,
-          pageViews: {$sum: 1},
-          visitors: {$addToSet: "$visitorId"},
-          sessions: {$addToSet: "$sessionId"},
-          signedIn: {$addToSet: "$userId"}
-        }
-      },
-      {
-        $project: {
-          _id: 0,
-          pageViews: 1,
-          uniqueVisitors: {$size: "$visitors"},
-          sessions: {$size: "$sessions"},
-          signedInVisitors: {$size: {$filter: {input: "$signedIn", cond: {$ne: ["$$this", null]}}}},
-          pageViewsPerVisitor: {
-            $cond: [
-              {$gt: [{$size: "$visitors"}, 0]},
-              {$round: [{$divide: ["$pageViews", {$size: "$visitors"}]}, 2]},
-              0
-            ]
-          }
-        }
-      }
+      {$group: {_id: null, pageViews: {$sum: 1}}}
+    ]).allowDiskUse(true);
+
+    const [visitorCount, signedInVisitorCount] = await Promise.all([
+      VisitorEvent.aggregate([
+        {$match: match},
+        {$group: {_id: "$visitorId"}},
+        {$count: "count"}
+      ]).allowDiskUse(true),
+      VisitorEvent.aggregate([
+        {$match: {...match, userId: {$exists: true, $ne: null}}},
+        {$group: {_id: "$userId"}},
+        {$count: "count"}
+      ]).allowDiskUse(true)
     ]);
 
     // Bounce = the visit opened exactly one page and left. Needs a per-session
@@ -119,7 +108,7 @@ exports.getVisitorAnalytics = async (req, res) => {
           singlePageSessions: {$sum: {$cond: [{$eq: ["$pageViews", 1]}, 1, 0]}}
         }
       }
-    ]);
+    ]).allowDiskUse(true);
 
     const totalSessions = sessionStats?.totalSessions || 0;
     const singlePageSessions = sessionStats?.singlePageSessions || 0;
@@ -132,34 +121,64 @@ exports.getVisitorAnalytics = async (req, res) => {
         {$match: match},
         {
           $group: {
-            _id: {$dateToString: {format, date: "$createdAt", timezone: BUSINESS_TZ}},
-            pageViews: {$sum: 1},
-            visitors: {$addToSet: "$visitorId"}
+            _id: {
+              bucket: {$dateToString: {format, date: "$createdAt", timezone: BUSINESS_TZ}},
+              visitor: "$visitorId"
+            },
+            pageViews: {$sum: 1}
           }
         },
-        {$project: {_id: 0, bucket: "$_id", pageViews: 1, uniqueVisitors: {$size: "$visitors"}}},
+        {
+          $group: {
+            _id: "$_id.bucket",
+            pageViews: {$sum: "$pageViews"},
+            uniqueVisitors: {$sum: 1}
+          }
+        },
+        {$project: {_id: 0, bucket: "$_id", pageViews: 1, uniqueVisitors: 1}},
         {$sort: {bucket: 1}}
-      ]),
+      ]).allowDiskUse(true),
       VisitorEvent.aggregate([
         {$match: match},
-        {$group: {_id: "$path", pageViews: {$sum: 1}, visitors: {$addToSet: "$visitorId"}}},
-        {$project: {_id: 0, path: "$_id", pageViews: 1, uniqueVisitors: {$size: "$visitors"}}},
+        {$group: {_id: {path: "$path", visitor: "$visitorId"}, pageViews: {$sum: 1}}},
+        {
+          $group: {
+            _id: "$_id.path",
+            pageViews: {$sum: "$pageViews"},
+            uniqueVisitors: {$sum: 1}
+          }
+        },
+        {$project: {_id: 0, path: "$_id", pageViews: 1, uniqueVisitors: 1}},
         {$sort: {pageViews: -1}},
         {$limit: 10}
-      ]),
+      ]).allowDiskUse(true),
       VisitorEvent.aggregate([
         {$match: match},
-        {$group: {_id: "$device", pageViews: {$sum: 1}, visitors: {$addToSet: "$visitorId"}}},
-        {$project: {_id: 0, device: "$_id", pageViews: 1, uniqueVisitors: {$size: "$visitors"}}},
+        {$group: {_id: {device: "$device", visitor: "$visitorId"}, pageViews: {$sum: 1}}},
+        {
+          $group: {
+            _id: "$_id.device",
+            pageViews: {$sum: "$pageViews"},
+            uniqueVisitors: {$sum: 1}
+          }
+        },
+        {$project: {_id: 0, device: "$_id", pageViews: 1, uniqueVisitors: 1}},
         {$sort: {pageViews: -1}}
-      ]),
+      ]).allowDiskUse(true),
       VisitorEvent.aggregate([
         {$match: {...match, referrer: {$exists: true, $nin: [null, ""]}}},
-        {$group: {_id: "$referrer", pageViews: {$sum: 1}, visitors: {$addToSet: "$visitorId"}}},
-        {$project: {_id: 0, referrer: "$_id", pageViews: 1, uniqueVisitors: {$size: "$visitors"}}},
+        {$group: {_id: {referrer: "$referrer", visitor: "$visitorId"}, pageViews: {$sum: 1}}},
+        {
+          $group: {
+            _id: "$_id.referrer",
+            pageViews: {$sum: "$pageViews"},
+            uniqueVisitors: {$sum: 1}
+          }
+        },
+        {$project: {_id: 0, referrer: "$_id", pageViews: 1, uniqueVisitors: 1}},
         {$sort: {pageViews: -1}},
         {$limit: 200}
-      ])
+      ]).allowDiskUse(true)
     ]);
 
     // Direct = visits with no referrer recorded at all.
@@ -170,9 +189,16 @@ exports.getVisitorAnalytics = async (req, res) => {
           $or: [{referrer: {$exists: false}}, {referrer: null}, {referrer: ""}]
         }
       },
-      {$group: {_id: null, pageViews: {$sum: 1}, visitors: {$addToSet: "$visitorId"}}},
-      {$project: {_id: 0, pageViews: 1, uniqueVisitors: {$size: "$visitors"}}}
-    ]);
+      {$group: {_id: {visitor: "$visitorId"}, pageViews: {$sum: 1}}},
+      {
+        $group: {
+          _id: null,
+          pageViews: {$sum: "$pageViews"},
+          uniqueVisitors: {$sum: 1}
+        }
+      },
+      {$project: {_id: 0, pageViews: 1, uniqueVisitors: 1}}
+    ]).allowDiskUse(true);
 
     // ── Timeline ──────────────────────────────────────────────────────────
     const timeline =
@@ -205,13 +231,13 @@ exports.getVisitorAnalytics = async (req, res) => {
       from: start.toISOString(),
       to: end.toISOString(),
       summary: {
-        ...(summary || {
-          pageViews: 0,
-          uniqueVisitors: 0,
-          sessions: 0,
-          signedInVisitors: 0,
-          pageViewsPerVisitor: 0
-        }),
+        pageViews: pageViewSummary?.pageViews || 0,
+        uniqueVisitors: visitorCount[0]?.count || 0,
+        sessions: totalSessions,
+        signedInVisitors: signedInVisitorCount[0]?.count || 0,
+        pageViewsPerVisitor: visitorCount[0]?.count
+          ? Number(((pageViewSummary?.pageViews || 0) / visitorCount[0].count).toFixed(2))
+          : 0,
         totalSessions,
         singlePageSessions,
         bounceRate

@@ -1,7 +1,6 @@
 /**
  * End-to-end verification of the visitor analytics pipeline against the real
- * database. Inserts synthetic events, then runs the exact aggregations the
- * dashboard uses.
+ * database. Inserts synthetic events, then requests every dashboard range.
  *
  *   node scripts/verify-analytics-pipeline.js
  *
@@ -12,11 +11,19 @@ require("dotenv").config();
 const mongoose = require("mongoose");
 const VisitorEvent = require("../modals/visitorEvent.modal");
 const { resolveWindow, BUSINESS_TZ, RANGES } = require("../utils/analyticsTime");
+const { getVisitorAnalytics } = require("../controllers/visitorAnalytics.controller");
 
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 
 const pad = (n) => String(n).padStart(2, "0");
+
+const mockRes = () => {
+  const res = { statusCode: 200, body: null };
+  res.status = (code) => { res.statusCode = code; return res; };
+  res.json = (body) => { res.body = body; return res; };
+  return res;
+};
 
 async function main() {
   await mongoose.connect(process.env.DBHOST);
@@ -62,6 +69,12 @@ async function main() {
       const { config, start, end } = resolveWindow(range, now);
       const match = { createdAt: { $gte: start, $lte: end }, visitorId: { $regex: "^__verify" } };
 
+      const response = mockRes();
+      await getVisitorAnalytics({ query: { range } }, response);
+      if (response.statusCode >= 400 || !response.body?.success) {
+        throw new Error(`${range} analytics request failed: ${response.body?.message || response.statusCode}`);
+      }
+
       const [summary] = await VisitorEvent.aggregate([
         { $match: match },
         {
@@ -103,7 +116,7 @@ async function main() {
       console.log(
         `${range.padEnd(6)} ${total > 0 ? "DATA" : "EMPTY".padEnd(6)}` +
           ` pageViews=${total} visitors=${summary?.uniqueVisitors ?? 0} ` +
-          `sessions=${summary?.sessions ?? 0} buckets=${buckets.length}`
+          `sessions=${summary?.sessions ?? 0} buckets=${buckets.length} endpoint=PASS`
       );
     }
 

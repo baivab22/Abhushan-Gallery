@@ -205,87 +205,129 @@ const getScannedOrders = async (req, res) => {
 // Get sales analytics data
 const getSalesAnalytics = async (req, res) => {
   try {
-    const { period = 'monthly' , page = 1, limit = 10} = req.query;
-    
-    
-   
+    const { period = 'monthly' } = req.query;
+
+    // Every order except an explicitly cancelled one counts towards sales.
+    // Legacy orders often have no `status` at all, so we must not require it.
+    const match = { status: { $ne: 'cancelled' } };
+
+    // `date` is the order date for current orders. Older documents only have
+    // `scannedAt`, so use it as a fallback instead of dropping those orders.
+    const orderDate = { $ifNull: ['$date', '$scannedAt'] };
 
     let groupFormat;
     switch (period) {
       case 'daily':
-        groupFormat = { year: { $year: "$scannedAt" }, month: { $month: "$scannedAt" }, day: { $dayOfMonth: "$scannedAt" } };
+        groupFormat = { year: { $year: orderDate }, month: { $month: orderDate }, day: { $dayOfMonth: orderDate } };
         break;
       case 'weekly':
-        groupFormat = { year: { $year: "$scannedAt" }, week: { $week: "$scannedAt" } };
+        groupFormat = { year: { $isoWeekYear: orderDate }, week: { $isoWeek: orderDate } };
         break;
       case 'yearly':
-        groupFormat = { year: { $year: "$scannedAt" } };
+        groupFormat = { year: { $year: orderDate } };
         break;
       default: // monthly
-        groupFormat = { year: { $year: "$scannedAt" }, month: { $month: "$scannedAt" } };
+        groupFormat = { year: { $year: orderDate }, month: { $month: orderDate } };
     }
 
     const salesData = await Orders.aggregate([
-      { $match: { isScanned: true } },
+      {
+        $match: {
+          ...match,
+          $or: [
+            { date: { $type: 'date' } },
+            { scannedAt: { $type: 'date' } }
+          ]
+        }
+      },
       {
         $group: {
           _id: groupFormat,
-          totalSales: { $sum: "$totalAmount" },
+          totalSales: { $sum: { $ifNull: ['$totalAmount', 0] } },
           orderCount: { $sum: 1 },
-          totalItems: { $sum: { $size: "$products" } }
+          totalItems: {
+            $sum: {
+              $reduce: {
+                input: { $ifNull: ['$products', []] },
+                initialValue: 0,
+                in: { $add: ['$$value', { $ifNull: ['$$this.quantity', 0] }] }
+              }
+            }
+          }
         }
       },
-      { $sort: { "_id.year": 1, "_id.month": 1, "_id.day": 1, "_id.week": 1 } }
+      { $sort: { '_id.year': 1, '_id.month': 1, '_id.day': 1, '_id.week': 1 } }
     ]);
 
+    // Top selling products aggregated from orders (by quantity sold).
+    // NOTE: `products.price` stores the line total for that product row, not
+    // the per-unit price, so revenue is the plain sum. Multiplying by quantity
+    // here would inflate revenue for every multi-quantity order.
+    const topProducts = await Orders.aggregate([
+      { $match: match },
+      { $unwind: '$products' },
+      { $match: { 'products.productId': { $ne: null } } },
+      {
+        $group: {
+          _id: '$products.productId',
+          totalQuantity: { $sum: { $ifNull: ['$products.quantity', 0] } },
+          totalRevenue: { $sum: { $ifNull: ['$products.price', 0] } }
+        }
+      },
+      { $sort: { totalQuantity: -1, totalRevenue: -1 } },
+      { $limit: 10 },
+      {
+        $lookup: {
+          from: 'products',
+          localField: '_id',
+          foreignField: '_id',
+          as: 'productDetails'
+        }
+      },
+      {
+        $project: {
+          _id: 1,
+          totalQuantity: 1,
+          totalRevenue: 1,
+          productDetails: { name: 1 },
+          // Convenience field for clients that do not want to dig into
+          // productDetails. Stays null when the product was deleted.
+          name: { $arrayElemAt: ['$productDetails.name', 0] }
+        }
+      }
+    ]);
 
+    // Full order list for the breakdown table and client-side range filtering.
+    // This intentionally includes unscanned orders: the Selling Analysis page
+    // reports sales from all placed orders (minus cancellations).
+    const orders = await Orders.find(match)
+      .populate('products.productId', 'name price')
+      .sort({ date: -1, scannedAt: -1, _id: -1 })
+      .lean();
 
+    const totalSales = orders.reduce((sum, order) => sum + (Number(order.totalAmount) || 0), 0);
+    const totalItems = orders.reduce(
+      (sum, order) =>
+        sum +
+        (Array.isArray(order.products)
+          ? order.products.reduce((itemSum, item) => itemSum + (Number(item.quantity) || 0), 0)
+          : 0),
+      0
+    );
 
-
-
-    // Get top selling products
-    // const topProducts = await Orders.aggregate([
-    //   { $match: { isScanned: true } },
-    //   { $unwind: "$products" },
-    //   {
-    //     $group: {
-    //       _id: "$products.productId",
-    //       totalQuantity: { $sum: "$products.quantity" },
-    //       totalRevenue: { $sum:  "$products.totalAmount"  }
-    //     }
-    //   },
-    //   { $sort: { totalQuantity: -1 } },
-    //   { $limit: 10 },
-    //   {
-    //     $lookup: {
-    //       from: "products",
-    //       localField: "_id",
-    //       foreignField: "_id",
-    //       as: "productDetails"
-    //     }
-    //   }
-    // ]);
-
-
-    const topProducts =  await Orders.find({ isScanned: true })
-      .populate('products.productId')
-      .populate('userId')
-      .sort({ scannedAt: -1 })
-      .limit(limit * 1)
-      .skip((page - 1) * limit);
-    const scannedOrders = await Orders.find({ isScanned: true })
-      .populate('products.productId')
-      .populate('userId')
-      .sort({ scannedAt: -1 })
-      // .limit(limit * 1)
-      .skip((page - 1) * limit);
-
-      
     res.status(200).json({
       success: true,
-      salesData:scannedOrders,
-      topProducts: topProducts,
-      period: period
+      salesData: orders,
+      aggregatedSalesData: salesData,
+      topProducts,
+      ordersCount: orders.length,
+      summary: {
+        totalSales,
+        totalOrders: orders.length,
+        totalItems,
+        averageOrderValue: orders.length > 0 ? totalSales / orders.length : 0
+      },
+      period
     });
 
   } catch (error) {
