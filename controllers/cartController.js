@@ -28,8 +28,24 @@ const findCartItem = (cart, { productId, routeId, colorName, size }) => {
   return candidates.find(matchesVariant) || candidates[0];
 };
 
-const getAvailableStock = async (productId) => {
-  const product = await Product.findById(productId).select('stockQuantity');
+const getAvailableStock = async (productId, colorName) => {
+  const product = await Product.findById(productId).select('stockQuantity images');
+  if (!product) return 0;
+
+  const hasVariantStock = Array.isArray(product.images) && product.images.some((img) => img && img.stockQuantity !== undefined && img.stockQuantity !== null);
+  if (hasVariantStock) {
+    // If a specific color is requested, use that variant's stock.
+    if (colorName !== undefined && colorName !== null && String(colorName).trim() !== '') {
+      const norm = normalizeVariant(colorName);
+      const match = (product.images || []).find((img) => normalizeVariant(img?.colorName) === norm);
+      if (match) return Math.max(0, Number(match.stockQuantity || 0));
+      // unknown color -> 0 to avoid overselling
+      return 0;
+    }
+    // No color specified: fall back to total (sum of variants) for legacy callers.
+    return (product.images || []).reduce((sum, img) => sum + Math.max(0, Number(img?.stockQuantity || 0)), 0);
+  }
+
   return Number(product?.stockQuantity || 0);
 };
 
@@ -55,28 +71,32 @@ const quantityOfProduct = (cart, productId) =>
 exports.createCart = async (req, res) => {
   try {
     const requestedProducts = Array.isArray(req.body?.products) ? req.body.products : [];
-    const requestedByProduct = new Map();
+    const requestedByVariant = new Map();
     for (const item of requestedProducts) {
       const productId = item?.productId;
       if (!productId) {
         return res.status(400).json({ message: 'productId is required for cart items' });
       }
 
-      const key = String(productId);
-      requestedByProduct.set(
-        key,
-        (requestedByProduct.get(key) || 0) + getRequestedQuantity(item?.quantity)
-      );
+      const colorName = item?.colorName;
+      const key = `${String(productId)}__${normalizeVariant(colorName)}`;
+      const existing = requestedByVariant.get(key) || { productId: String(productId), colorName, quantity: 0 };
+      existing.quantity += getRequestedQuantity(item?.quantity);
+      requestedByVariant.set(key, existing);
     }
 
     const existingCart = await Cart.findOne({ userId: req.body.userId });
 
-    for (const [productId, quantity] of requestedByProduct) {
-      const stockQuantity = await getAvailableStock(productId);
-      const alreadyInCart = quantityOfProduct(existingCart, productId);
-      if (alreadyInCart + quantity > stockQuantity) {
+    for (const [, reqItem] of requestedByVariant) {
+      const stockQuantity = await getAvailableStock(reqItem.productId, reqItem.colorName);
+      const alreadyInCart = (existingCart?.products || []).reduce((total, item) => {
+        const sameProduct = getLineProductId(item) === String(reqItem.productId);
+        const sameColor = normalizeVariant(item?.colorName) === normalizeVariant(reqItem.colorName);
+        return sameProduct && sameColor ? total + Number(item.quantity || 0) : total;
+      }, 0);
+      if (alreadyInCart + reqItem.quantity > stockQuantity) {
         return res.status(400).json({
-          message: `Only ${Math.max(0, stockQuantity - alreadyInCart)} items available in stock`,
+          message: `Only ${Math.max(0, stockQuantity - alreadyInCart)} items available in stock for the selected color`,
         });
       }
     }
@@ -143,15 +163,21 @@ exports.updateCartProduct = async (req, res) => {
       if (productToUpdate) {
         const targetProductId =
           productToUpdate.productId?._id || productToUpdate.productId || productId;
-        const stockQuantity = await getAvailableStock(targetProductId);
+        const targetColor = colorName !== undefined ? colorName : productToUpdate.colorName;
+        const stockQuantity = await getAvailableStock(targetProductId, targetColor);
         const requestedQuantity = getRequestedQuantity(quantity);
-        const otherLinesQuantity =
-          quantityOfProduct(cart, targetProductId) -
-          Number(productToUpdate.quantity || 0);
+        // Stock is tracked per color variant (when configured). Only count cart
+        // lines for the same product + same color against this variant's stock.
+        const otherLinesQuantity = (cart.products || []).reduce((total, item) => {
+          if (String(item?._id || '') === String(productToUpdate?._id || '')) return total;
+          const sameProduct = getLineProductId(item) === String(targetProductId);
+          const sameColor = normalizeVariant(item?.colorName) === normalizeVariant(targetColor);
+          return sameProduct && sameColor ? total + Number(item.quantity || 0) : total;
+        }, 0);
 
         if (otherLinesQuantity + requestedQuantity > stockQuantity) {
           return res.status(400).json({
-            message: `Only ${Math.max(0, stockQuantity - otherLinesQuantity)} items available in stock`,
+            message: `Only ${Math.max(0, stockQuantity - otherLinesQuantity)} items available in stock for the selected color`,
           });
         }
 

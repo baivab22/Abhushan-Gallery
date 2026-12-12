@@ -7,6 +7,33 @@ const subCategoryNestedSchema = new mongoose.Schema({
     unique: true,
     index: true,
   },
+  discountPercentage: {
+    type: Number,
+    default: 0,
+    min: 0,
+    max: 100,
+  },
+  // Prompts are inherited by products created under this category. Three
+  // separate prompts let the AI generate a name, a description and a product
+  // image with different instructions.
+  namePrompt: {
+    type: String,
+    default: "",
+  },
+  descriptionPrompt: {
+    type: String,
+    default: "",
+  },
+  imagePrompt: {
+    type: String,
+    default: "",
+  },
+  // Legacy single prompt. Still read as a fallback for imagePrompt so that
+  // categories saved before the split keep working.
+  defaultPrompt: {
+    type: String,
+    default: "",
+  },
 });
 
 // Schema for subcategories (can have nested subcategories)
@@ -15,6 +42,33 @@ const subCategorySchema = new mongoose.Schema({
     type: String,
     unique: true,
     index: true,
+  },
+  discountPercentage: {
+    type: Number,
+    default: 0,
+    min: 0,
+    max: 100,
+  },
+  // Prompts are inherited by products created under this category. Three
+  // separate prompts let the AI generate a name, a description and a product
+  // image with different instructions.
+  namePrompt: {
+    type: String,
+    default: "",
+  },
+  descriptionPrompt: {
+    type: String,
+    default: "",
+  },
+  imagePrompt: {
+    type: String,
+    default: "",
+  },
+  // Legacy single prompt. Still read as a fallback for imagePrompt so that
+  // categories saved before the split keep working.
+  defaultPrompt: {
+    type: String,
+    default: "",
   },
   subCategories: [
     {
@@ -34,6 +88,33 @@ const categorySchema = new mongoose.Schema({
   image: {
     type: String, // You can store image URL or path here
     default: null,
+  },
+  discountPercentage: {
+    type: Number,
+    default: 0,
+    min: 0,
+    max: 100,
+  },
+  // Prompts are inherited by products created under this category. Three
+  // separate prompts let the AI generate a name, a description and a product
+  // image with different instructions.
+  namePrompt: {
+    type: String,
+    default: "",
+  },
+  descriptionPrompt: {
+    type: String,
+    default: "",
+  },
+  imagePrompt: {
+    type: String,
+    default: "",
+  },
+  // Legacy single prompt. Still read as a fallback for imagePrompt so that
+  // categories saved before the split keep working.
+  defaultPrompt: {
+    type: String,
+    default: "",
   },
   subCategories: [
     {

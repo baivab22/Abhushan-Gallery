@@ -16,6 +16,13 @@ const {
   queueProductForIndexing,
   removeProductFromIndex,
 } = require("../services/visualSearch/indexer.service");
+const {
+  maybeGenerateAndReplaceFile,
+  generateProductImageStrict,
+} = require("../services/cloudflareImage.service");
+const {
+  generateProductDetailsFromImage,
+} = require("../services/productDetailsGenerator.service");
 
 // Product reads must never return an expired flash sale price. The sync only
 // touches campaigns whose window has elapsed, so this is a cheap guard.
@@ -55,6 +62,81 @@ const parseColorNames = (body) => {
   if (raw === undefined || raw === null || raw === "") return [];
   const names = parseBodyArray(raw);
   return names.map((name) => String(name).trim()).filter(Boolean);
+};
+
+// Per-variant prompts travel as repeated `colorPrompt` fields, one per
+// `coloredImage` file and in the same order. A variant without its own prompt
+// falls back to the product/category prompt; when neither exists the original
+// upload is kept as-is.
+const getPromptForUploadedFile = (body, index, fallbackPrompt = "") => {
+  // The admin may have already generated this variant's image client-side via
+  // the "Generate image" button. In that case the uploaded bytes are final and
+  // must not be regenerated again during save.
+  const skipFlags = parseBodyArray(body?.colorSkipAI ?? body?.colorskipai);
+  const skip = skipFlags[index];
+  if (skip === true || skip === "true" || skip === 1 || skip === "1") return "";
+
+  const prompts = parseBodyArray(body?.colorPrompt ?? body?.colorprompt);
+  const ownPrompt = prompts[index] !== undefined ? String(prompts[index]).trim() : "";
+  if (ownPrompt) return ownPrompt;
+  return String(fallbackPrompt || "").trim();
+};
+
+const toFiniteNumber = (value) => {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+};
+
+const resolveCategoryDiscount = async ({ categoryId, subCategoryId, nestedSubCategoryId }) => {
+  // Most specific wins: nested subcategory > subcategory > category.
+  if (nestedSubCategoryId) {
+    const nested = await SubCategoryNested.findById(nestedSubCategoryId).select('discountPercentage');
+    const nestedDiscount = toFiniteNumber(nested?.discountPercentage);
+    if (nestedDiscount && nestedDiscount > 0) return nestedDiscount;
+  }
+  if (subCategoryId) {
+    const sub = await SubCategory.findById(subCategoryId).select('discountPercentage');
+    const subDiscount = toFiniteNumber(sub?.discountPercentage);
+    if (subDiscount && subDiscount > 0) return subDiscount;
+  }
+  if (categoryId) {
+    const cat = await Category.findById(categoryId).select('discountPercentage');
+    const catDiscount = toFiniteNumber(cat?.discountPercentage);
+    if (catDiscount && catDiscount > 0) return catDiscount;
+  }
+  return 0;
+};
+
+const applyCategoryDiscountIfNeeded = async ({ body, originalPrice }) => {
+  const explicitDiscount = toFiniteNumber(body.discountPercentage);
+  const explicitDiscountedPrice = toFiniteNumber(body.discountedPrice);
+  const hasExplicitDiscount = explicitDiscount !== null && explicitDiscount > 0;
+  const hasExplicitDiscountedPrice = explicitDiscountedPrice !== null && explicitDiscountedPrice > 0;
+
+  // Respect explicit values provided by the client.
+  if (hasExplicitDiscount || hasExplicitDiscountedPrice) {
+    return {
+      discountPercentage: explicitDiscount ?? 0,
+      discountedPrice: explicitDiscountedPrice ?? 0,
+    };
+  }
+
+  const resolvedDiscount = await resolveCategoryDiscount({
+    categoryId: body.category,
+    subCategoryId: body.subCategory,
+    nestedSubCategoryId: body.nestedSubCategory,
+  });
+
+  if (resolvedDiscount > 0 && originalPrice && originalPrice > 0) {
+    const discountedPrice = Math.round((originalPrice - (originalPrice * resolvedDiscount) / 100) * 100) / 100;
+    return { discountPercentage: resolvedDiscount, discountedPrice };
+  }
+
+  return {
+    discountPercentage: explicitDiscount ?? 0,
+    discountedPrice: explicitDiscountedPrice ?? 0,
+  };
 };
 
 // Sizes are an optional list of "options" for a product, not a stock count.
@@ -148,25 +230,54 @@ const toRawImage = (img) => {
   };
 };
 
-const buildColorVariantImages = (colorNames, colorImages) => {
+const parseVariantStocks = (body) => {
+  const raw = body?.colorStock ?? body?.colorStocks ?? body?.variantStock ?? body?.variantStocks;
+  if (raw === undefined || raw === null || raw === "") return [];
+  return parseBodyArray(raw).map((value) => {
+    if (value === undefined || value === null || value === "") return null;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.floor(n);
+  });
+};
+
+const getStockForVariantIndex = (body, index, fallback = 0) => {
+  const stocks = parseVariantStocks(body);
+  const own = stocks[index];
+  if (own !== null && own !== undefined) return own;
+  return Math.max(0, Math.floor(Number(fallback) || 0));
+};
+
+const buildColorVariantImages = (colorNames, colorImages, body = {}, existingStocks = []) => {
   const variants = [];
 
   for (let index = 0; index < colorImages.length; index++) {
     const colorName = (colorNames[index] && String(colorNames[index]).trim()) || `Color ${index + 1}`;
     const filename = colorImages[index].filename;
+    const stockQuantity = getStockForVariantIndex(body, index, existingStocks[index] ?? 5);
     const existing = variants.find((variant) => variant.colorName === colorName);
 
     if (existing) {
       existing.coloredImages.push(filename);
+      // keep first provided stock for the color; if later explicit value exists prefer it
+      if (stockQuantity !== null && stockQuantity !== undefined) existing.stockQuantity = stockQuantity;
     } else {
       variants.push({
         colorName,
+        stockQuantity,
         coloredImages: [filename],
       });
     }
   }
 
   return variants;
+};
+
+const computeTotalStock = (images = [], fallback = 0) => {
+  if (!Array.isArray(images) || images.length === 0) return Math.max(0, Math.floor(Number(fallback) || 0));
+  const hasVariantStock = images.some((img) => img && img.stockQuantity !== undefined && img.stockQuantity !== null && img.stockQuantity !== "");
+  if (!hasVariantStock) return Math.max(0, Math.floor(Number(fallback) || 0));
+  return images.reduce((sum, img) => sum + Math.max(0, Math.floor(Number(img?.stockQuantity) || 0)), 0);
 };
 
 const getVideoFilePaths = (filename) => ({
@@ -217,13 +328,13 @@ exports.createProduct = async (req, res, next) => {
           colorNames.push(`Color ${i + 1}`);
         }
 
-        // Group same-color uploads into a single color variant
-        const groupedVariants = buildColorVariantImages(colorNames, colorImages);
+        // Group same-color uploads into a single color variant (files may be replaced later after prompt resolution)
+        const groupedVariants = buildColorVariantImages(colorNames, colorImages, req.body);
         images = groupedVariants;
 
         groupedVariants.forEach((variant) => {
           console.log(
-            `Added image variant: ${variant.colorName} (${variant.coloredImages.join(", ")})`
+            `Added image variant: ${variant.colorName} (stock: ${variant.stockQuantity ?? 0}, ${variant.coloredImages.join(", ")})`
           );
         });
       }
@@ -242,22 +353,109 @@ exports.createProduct = async (req, res, next) => {
 
       // ✅ VALIDATION: Convert numeric fields (price and originalPrice are optional)
       const price = req.body.price ? Number(req.body.price) : null;
-      const stockQuantity = Number(req.body.stockQuantity);
+      const stockQuantityRaw = req.body.stockQuantity;
+      let stockQuantity = stockQuantityRaw === undefined || stockQuantityRaw === '' ? null : Number(stockQuantityRaw);
       const originalPrice = req.body.originalPrice ? Number(req.body.originalPrice) : null;
-      const discountedPrice = req.body.discountedPrice ? Number(req.body.discountedPrice) : null;
-      const discountPercentage = req.body.discountPercentage ? Number(req.body.discountPercentage) : null;
+      let discountedPrice = req.body.discountedPrice ? Number(req.body.discountedPrice) : null;
+      let discountPercentage = req.body.discountPercentage ? Number(req.body.discountPercentage) : null;
 
       // Validate only if provided
       if (price !== null && (isNaN(price) || price < 0)) {
         return res.status(400).json({ error: "Price must be a valid positive number" });
       }
-      if (isNaN(stockQuantity) || stockQuantity < 0) {
+      if (stockQuantity !== null && (isNaN(stockQuantity) || stockQuantity < 0)) {
         return res.status(400).json({ error: "Stock quantity must be a valid positive number" });
+      }
+
+      // Color-specific stock is the source of truth when provided. Fall back to
+      // the legacy product-level stock for older clients.
+      const hasColorStock = Array.isArray(images) && images.some((img) => img && img.stockQuantity !== undefined && img.stockQuantity !== null);
+      if (hasColorStock) {
+        stockQuantity = computeTotalStock(images, stockQuantity ?? 0);
+      } else if (stockQuantity === null) {
+        return res.status(400).json({ error: "Stock quantity is required (provide per-color stock or product stock)" });
+      }
+
+      // Auto-apply category/subcategory discount when admin didn't set one explicitly
+      const autoDiscount = await applyCategoryDiscountIfNeeded({
+        body: req.body,
+        originalPrice,
+      });
+      if ((discountPercentage === null || discountPercentage === 0) && (discountedPrice === null || discountedPrice === 0)) {
+        discountPercentage = autoDiscount.discountPercentage;
+        discountedPrice = autoDiscount.discountedPrice;
+      }
+
+      // Resolve prompt: use explicit non-empty prompt; otherwise fall back to category hierarchy default.
+      let prompt = req.body.prompt !== undefined ? String(req.body.prompt) : "";
+      if (!prompt.trim()) {
+        const selectPrompt = "imagePrompt defaultPrompt";
+        const nested = req.body.nestedSubCategory ? await SubCategoryNested.findById(req.body.nestedSubCategory).select(selectPrompt) : null;
+        const nestedPrompt = nested?.imagePrompt || nested?.defaultPrompt;
+        const sub = (!nestedPrompt && req.body.subCategory) ? await SubCategory.findById(req.body.subCategory).select(selectPrompt) : null;
+        const subPrompt = sub?.imagePrompt || sub?.defaultPrompt;
+        const cat = (!nestedPrompt && !subPrompt && req.body.category) ? await Category.findById(req.body.category).select(selectPrompt) : null;
+        const catPrompt = cat?.imagePrompt || cat?.defaultPrompt;
+        prompt = (nestedPrompt || subPrompt || catPrompt || "").toString();
+      }
+
+      // Generate an AI image per uploaded variant when that variant has a
+      // prompt. Variants without a prompt (and no product-level default) keep
+      // the original upload.
+      const promptForImages = String(prompt || "").trim();
+      if (colorImages.length > 0) {
+        const uploadDir = path.join(__dirname, "../uploads/products");
+        let replacedAny = false;
+
+        for (let i = 0; i < colorImages.length; i++) {
+          const filePrompt = getPromptForUploadedFile(req.body, i, promptForImages);
+          if (!filePrompt) continue;
+
+          try {
+            const newFilename = await maybeGenerateAndReplaceFile(colorImages[i], filePrompt, uploadDir);
+            if (newFilename && newFilename !== colorImages[i].filename) {
+              colorImages[i].filename = newFilename;
+              colorImages[i].path = path.join(uploadDir, newFilename);
+              replacedAny = true;
+            }
+          } catch (genErr) {
+            console.error(`[CloudflareImage] Failed for image ${i + 1}, keeping original:`, genErr?.message || genErr);
+          }
+        }
+
+        // Rebuild image variant records with possibly-updated filenames.
+        if (replacedAny) {
+          const rebuiltNames = [];
+          if (Array.isArray(req.body.colorName)) {
+            rebuiltNames.push(...req.body.colorName.filter(name => name && String(name).trim()));
+          } else if (typeof req.body.colorName === 'string' && req.body.colorName.trim()) {
+            rebuiltNames.push(req.body.colorName.trim());
+          }
+          for (let i = rebuiltNames.length; i < colorImages.length; i++) rebuiltNames.push(`Color ${i + 1}`);
+          images = buildColorVariantImages(rebuiltNames, colorImages, req.body);
+        }
+      }
+
+      const sku = req.body.sku !== undefined && req.body.sku !== null ? String(req.body.sku).trim() : "";
+      if (sku) {
+        const existingBySku = await Product.findOne({ sku }).select('_id name sku').lean();
+        if (existingBySku) {
+          return res.status(409).json({
+            error: "A product with this SKU already exists. Please review the existing product instead of creating a duplicate.",
+            code: "DUPLICATE_SKU",
+            existingProduct: {
+              id: String(existingBySku._id),
+              name: existingBySku.name,
+              sku: existingBySku.sku || "",
+            },
+          });
+        }
       }
 
       // Create the product
       const newProduct = new Product({
         name: req.body.name.trim(),
+        sku: sku,
         price: price,
         stockQuantity: stockQuantity,
         images: images,
@@ -270,6 +468,12 @@ exports.createProduct = async (req, res, next) => {
         nestedSubCategory: req.body.nestedSubCategory || null,
         discountPercentage: discountPercentage,
         description: req.body.description ? req.body.description.trim() : "",
+        prompt: prompt,
+        namePrompt: req.body.namePrompt !== undefined ? String(req.body.namePrompt) : "",
+        descriptionPrompt:
+          req.body.descriptionPrompt !== undefined
+            ? String(req.body.descriptionPrompt)
+            : "",
         isNewArrivals: req.body.isNewArrivals === 'true' || req.body.isNewArrivals === true,
         isBestSelling: req.body.isBestSelling === 'true' || req.body.isBestSelling === true,
         isWatchAndShop: req.body.isWatchAndShop === 'true' || req.body.isWatchAndShop === true,
@@ -277,6 +481,9 @@ exports.createProduct = async (req, res, next) => {
         isHotSelling: req.body.isHotSelling === 'true' || req.body.isHotSelling === true,
       });
 
+      if (newProduct.isHotSelling) {
+        await Product.updateMany({ isHotSelling: true }, { $set: { isHotSelling: false } });
+      }
       const savedProduct = await newProduct.save();
 
       // Visual search embeddings are generated asynchronously by the worker.
@@ -1121,7 +1328,7 @@ exports.updateProduct = async (req, res, next) => {
     if (req.body.price !== undefined && isNaN(parseFloat(req.body.price))) {
       return res.status(400).json({ error: "Price must be a valid number" });
     }
-    if (req.body.stockQuantity !== undefined && isNaN(parseInt(req.body.stockQuantity))) {
+    if (req.body.stockQuantity !== undefined && req.body.stockQuantity !== '' && isNaN(parseInt(req.body.stockQuantity))) {
       return res.status(400).json({ error: "Stock quantity must be a valid number" });
     }
 
@@ -1200,7 +1407,44 @@ exports.updateProduct = async (req, res, next) => {
             : JSON.stringify(variantsMetaRaw)
         );
         if (Array.isArray(meta) && meta.length > 0) {
+          const existingStocks = parseVariantStocks(req.body);
           const newFiles = getUploadedFiles(req.files, "coloredImage");
+
+          // Generate an AI image per newly uploaded variant when a prompt is
+          // available for it. Files without a prompt keep their original bytes.
+          const promptForImages = req.body.prompt !== undefined ? String(req.body.prompt).trim() : "";
+          if (newFiles.length > 0) {
+            const uploadDir = path.join(__dirname, "../uploads/products");
+            for (let i = 0; i < newFiles.length; i++) {
+              const filePrompt = getPromptForUploadedFile(req.body, i, promptForImages);
+              if (!filePrompt) continue;
+
+              try {
+                const newFilename = await maybeGenerateAndReplaceFile(newFiles[i], filePrompt, uploadDir);
+                if (newFilename && newFilename !== newFiles[i].filename) {
+                  newFiles[i].filename = newFilename;
+                  newFiles[i].path = path.join(uploadDir, newFilename);
+                }
+              } catch (genErr) {
+                console.error(`[CloudflareImage] Failed for image ${i + 1}, keeping original:`, genErr?.message || genErr);
+              }
+            }
+          }
+          // `colorGenerated` marks files already produced by the dashboard's
+          // Generate AI Image button and accepted by the admin. They must be
+          // stored as the variant's main image, ahead of saved images. Build the
+          // set after AI processing so renamed files are matched correctly.
+          const generatedFlags = parseBodyArray(
+            req.body?.colorGenerated ?? req.body?.colorgenerated
+          );
+          const generatedFilenames = new Set();
+          newFiles.forEach((file, index) => {
+            const flag = generatedFlags[index];
+            if (flag === true || flag === "true" || flag === 1 || flag === "1") {
+              generatedFilenames.add(file.filename);
+            }
+          });
+
           const newFilesByColorName = groupUploadedColorFilesByColorName(req.body, newFiles);
           const rebuilt = [];
 
@@ -1235,14 +1479,29 @@ exports.updateProduct = async (req, res, next) => {
             });
 
             const newImagesForColor = newFilesByColorName[colorName] || [];
-            if (newImagesForColor.length > 0) {
-              retainedExistingImages.push(...newImagesForColor);
-            }
+            const generatedNewImages = newImagesForColor.filter((filename) =>
+              generatedFilenames.has(filename)
+            );
+            const otherNewImages = newImagesForColor.filter(
+              (filename) => !generatedFilenames.has(filename)
+            );
 
-            if (retainedExistingImages.length > 0) {
+            // An accepted generated image becomes the first (main) image for
+            // the variant. Original uploads keep the previous append behaviour.
+            const coloredImages =
+              generatedNewImages.length > 0
+                ? [...generatedNewImages, ...retainedExistingImages, ...otherNewImages]
+                : [...retainedExistingImages, ...otherNewImages];
+
+            if (coloredImages.length > 0) {
+              const stockRaw = slot.stockQuantity ?? slot.stock ?? slot.quantity;
+              const stockQuantity = (stockRaw === '' || stockRaw === undefined || stockRaw === null)
+                ? (Number.isFinite(Number(existingStocks[i])) ? Math.max(0, Math.floor(Number(existingStocks[i]))) : 0)
+                : Math.max(0, Math.floor(Number(stockRaw) || 0));
               rebuilt.push({
                 colorName,
-                coloredImages: retainedExistingImages,
+                stockQuantity,
+                coloredImages,
               });
             }
           }
@@ -1307,6 +1566,25 @@ exports.updateProduct = async (req, res, next) => {
     } else {
       const colorImages = getUploadedFiles(req.files, "coloredImage");
       if (colorImages.length > 0) {
+
+        // Generate AI images per uploaded variant when a prompt is provided.
+        // Files without a prompt keep the original upload.
+        const promptForImages = req.body.prompt !== undefined ? String(req.body.prompt).trim() : "";
+        const uploadDir = path.join(__dirname, "../uploads/products");
+        for (let i = 0; i < colorImages.length; i++) {
+          const filePrompt = getPromptForUploadedFile(req.body, i, promptForImages);
+          if (!filePrompt) continue;
+
+          try {
+            const newFilename = await maybeGenerateAndReplaceFile(colorImages[i], filePrompt, uploadDir);
+            if (newFilename && newFilename !== colorImages[i].filename) {
+              colorImages[i].filename = newFilename;
+              colorImages[i].path = path.join(uploadDir, newFilename);
+            }
+          } catch (genErr) {
+            console.error(`[CloudflareImage] Failed for image ${i + 1}, keeping original:`, genErr?.message || genErr);
+          }
+        }
       
       // Get color names - handle multiple formats
       let colorNames = [];
@@ -1345,7 +1623,7 @@ exports.updateProduct = async (req, res, next) => {
       }
 
       // ✅ Embed new images directly
-      const groupedVariants = buildColorVariantImages(colorNames, colorImages);
+      const groupedVariants = buildColorVariantImages(colorNames, colorImages, req.body);
       for (let i = colorNames.length; i < colorImages.length; i++) {
         if (!colorNames[i]) {
           colorNames[i] = `Color ${i + 1}`;
@@ -1365,6 +1643,9 @@ exports.updateProduct = async (req, res, next) => {
                   ...variant.coloredImages,
                 ];
                 existing.coloredImage = existing.coloredImages[0];
+                if (variant.stockQuantity !== undefined && variant.stockQuantity !== null) {
+                  existing.stockQuantity = variant.stockQuantity;
+                }
               } else {
                 images.push(variant);
               }
@@ -1392,19 +1673,27 @@ exports.updateProduct = async (req, res, next) => {
         throw imageError;
       }
       } else {
-        // ✅ Color-only update: no new files, but colorName values were sent
+        // ✅ Color-only/stock-only update: no new files, but colorName/stock values were sent
         const colorNames = parseColorNames(req.body);
-        if (colorNames.length > 0 && images.length > 0) {
-          images = images.map((img, index) => ({
-            colorName:
-              colorNames[index] !== undefined && colorNames[index] !== ""
-                ? String(colorNames[index]).trim()
-                : img.colorName,
-            coloredImages: img.coloredImages ||
-              (img.coloredImage ? [img.coloredImage] : []),
-          }));
+        const variantStocks = parseVariantStocks(req.body);
+        if ((colorNames.length > 0 || variantStocks.length > 0) && images.length > 0) {
+          images = images.map((img, index) => {
+            const stockRaw = variantStocks[index];
+            const nextStock = (stockRaw !== null && stockRaw !== undefined)
+              ? stockRaw
+              : (img.stockQuantity ?? 0);
+            return {
+              colorName:
+                colorNames[index] !== undefined && colorNames[index] !== ""
+                  ? String(colorNames[index]).trim()
+                  : img.colorName,
+              stockQuantity: Math.max(0, Math.floor(Number(nextStock) || 0)),
+              coloredImages: img.coloredImages ||
+                (img.coloredImage ? [img.coloredImage] : []),
+            };
+          });
           console.log(
-            `✅ Updated ${Math.min(colorNames.length, images.length)} variant color(s) without new files`
+            `✅ Updated ${Math.min(Math.max(colorNames.length, variantStocks.length), images.length)} variant(s) without new files`
           );
         }
       }
@@ -1444,12 +1733,30 @@ exports.updateProduct = async (req, res, next) => {
     // ✅ IMPROVED: Update product with new data and validation
     const previousStockQuantity = Number(product.stockQuantity || 0);
     product.name = req.body.name || product.name;
+    if (req.body.sku !== undefined) {
+      const nextSku = String(req.body.sku || '').trim();
+      if (nextSku) {
+        const conflict = await Product.findOne({ sku: nextSku, _id: { $ne: product._id } }).select('_id name sku').lean();
+        if (conflict) {
+          return res.status(409).json({
+            error: "A product with this SKU already exists. Please use a different SKU.",
+            code: "DUPLICATE_SKU",
+            existingProduct: { id: String(conflict._id), name: conflict.name, sku: conflict.sku || "" },
+          });
+        }
+      }
+      product.sku = nextSku;
+    }
     product.price =
       req.body.price !== undefined ? parseFloat(req.body.price) : product.price;
-    product.stockQuantity =
-      req.body.stockQuantity !== undefined
-        ? parseInt(req.body.stockQuantity)
-        : product.stockQuantity;
+    // Stock is tracked per color variant. If per-variant stock is present,
+    // derive the product total from variants; otherwise respect legacy total.
+    const hasVariantStock = Array.isArray(images) && images.some((img) => img && img.stockQuantity !== undefined && img.stockQuantity !== null);
+    if (hasVariantStock) {
+      product.stockQuantity = computeTotalStock(images, product.stockQuantity);
+    } else if (req.body.stockQuantity !== undefined) {
+      product.stockQuantity = parseInt(req.body.stockQuantity);
+    }
     product.images = images;
     product.markModified("images");
     if (req.body.sizes !== undefined || req.body.size !== undefined) {
@@ -1474,6 +1781,15 @@ exports.updateProduct = async (req, res, next) => {
         ? parseFloat(req.body.discountPercentage)
         : product.discountPercentage;
     product.description = req.body.description || product.description;
+    if (req.body.prompt !== undefined) {
+      product.prompt = String(req.body.prompt);
+    }
+    if (req.body.namePrompt !== undefined) {
+      product.namePrompt = String(req.body.namePrompt);
+    }
+    if (req.body.descriptionPrompt !== undefined) {
+      product.descriptionPrompt = String(req.body.descriptionPrompt);
+    }
     product.isNewArrivals =
       req.body.isNewArrivals !== undefined
         ? req.body.isNewArrivals === "true" || req.body.isNewArrivals === true
@@ -1494,6 +1810,10 @@ exports.updateProduct = async (req, res, next) => {
       req.body.isHotSelling !== undefined
         ? req.body.isHotSelling === "true" || req.body.isHotSelling === true
         : product.isHotSelling;
+
+    if (product.isHotSelling) {
+      await Product.updateMany({ _id: { $ne: product._id }, isHotSelling: true }, { $set: { isHotSelling: false } });
+    }
 
     // A product inside a live flash sale keeps its sale price. If an admin
     // edits the price, treat the submitted value as the NEW pre-sale baseline
@@ -1641,6 +1961,114 @@ exports.productListByCategory = async (req, res, next) => {
   }
 };
 
+// Generates a product name + description from an uploaded photo. The image is
+// handled in memory because it only needs to be analysed, not persisted.
+exports.generateProductDetails = async (req, res) => {
+  try {
+    if (!req.file?.buffer?.length) {
+      return res.status(400).json({
+        success: false,
+        message: "Please upload a product image.",
+      });
+    }
+
+    let categoryOptions = [];
+    try {
+      const rawTaxonomy = req.body?.categoryOptions;
+      categoryOptions = Array.isArray(rawTaxonomy)
+        ? rawTaxonomy
+        : typeof rawTaxonomy === "string"
+          ? JSON.parse(rawTaxonomy)
+          : [];
+      if (!Array.isArray(categoryOptions)) categoryOptions = [];
+    } catch (taxonomyError) {
+      categoryOptions = [];
+    }
+
+    const details = await generateProductDetailsFromImage({
+      buffer: req.file.buffer,
+      mimeType: req.file.mimetype,
+      categoryName: req.body?.categoryName,
+      subCategoryName: req.body?.subCategoryName,
+      nestedSubCategoryName: req.body?.nestedSubCategoryName,
+      namePrompt: req.body?.namePrompt,
+      descriptionPrompt: req.body?.descriptionPrompt,
+      categoryOptions,
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: details,
+    });
+  } catch (error) {
+    console.error(
+      "[ProductDetailsGenerator] Generation failed:",
+      error?.message || error
+    );
+    return res.status(error?.status || 500).json({
+      success: false,
+      message:
+        error?.message ||
+        "Could not generate product details right now. Please try again.",
+      code: error?.code || "AI_DETAILS_ERROR",
+    });
+  }
+};
+
+// Generates a single variant image from an uploaded base photo + prompt. The
+// result is returned as a data URL so the dashboard can preview it and upload
+// it later with the rest of the variant images.
+exports.generateProductImageVariant = async (req, res) => {
+  try {
+    if (!req.file?.buffer?.length) {
+      return res.status(400).json({
+        success: false,
+        message: "Please upload a product image to use as the base.",
+        code: "AI_IMAGE_NO_IMAGE",
+      });
+    }
+
+    const prompt = String(req.body?.prompt || "").trim();
+    if (!prompt) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter an image prompt first.",
+        code: "AI_IMAGE_NO_PROMPT",
+      });
+    }
+
+    const generated = await generateProductImageStrict(
+      {
+        buffer: req.file.buffer,
+        mimeType: req.file.mimetype,
+      },
+      prompt
+    );
+
+    const mimeType = generated.mimeType || "image/png";
+    const dataUrl = `data:${mimeType};base64,${generated.buffer.toString(
+      "base64"
+    )}`;
+
+    return res.status(200).json({
+      success: true,
+      data: { dataUrl, mimeType },
+    });
+  } catch (error) {
+    console.error(
+      "[CloudflareImage] Variant generation failed:",
+      error?.message || error
+    );
+    return res.status(error?.status || 500).json({
+      success: false,
+      message:
+        error?.message ||
+        "Could not generate the image right now. Please try again.",
+      code: error?.code || "AI_IMAGE_ERROR",
+    });
+  }
+};
+
 exports.CreateProductImage = async (req, res, next) => {
   try {
     console.log("CreateProductImage called");
@@ -1679,7 +2107,7 @@ exports.CreateProductImage = async (req, res, next) => {
     // ✅ VALIDATION: Check if colorNames are provided
     let colorNames = [];
     if (Array.isArray(req.body.colorName)) {
-      colorNames = req.body.colorName.filter(name => name && name.trim());
+      colorNames = req.body.colorName.filter(name => name && String(name).trim());
     } else if (typeof req.body.colorName === 'string' && req.body.colorName.trim()) {
       colorNames = [req.body.colorName.trim()];
     }
@@ -1697,19 +2125,59 @@ exports.CreateProductImage = async (req, res, next) => {
 
     console.log(`Final color names:`, colorNames);
 
+    // Generate an AI image per uploaded variant when a prompt is provided.
+    // Per-variant `colorPrompt` (same order as files) wins; otherwise fall back
+    // to the request/product prompt. If no prompt resolves for a file, the
+    // original upload is kept as-is.
+    const promptForImages = String(req.body.prompt || product.prompt || "").trim();
+    const uploadDir = path.join(__dirname, "../uploads/products");
+    for (let i = 0; i < colorImages.length; i++) {
+      const filePrompt = getPromptForUploadedFile(req.body, i, promptForImages);
+      if (!filePrompt) continue;
+
+      try {
+        const newFilename = await maybeGenerateAndReplaceFile(colorImages[i], filePrompt, uploadDir);
+        if (newFilename && newFilename !== colorImages[i].filename) {
+          colorImages[i].filename = newFilename;
+          colorImages[i].path = path.join(uploadDir, newFilename);
+        }
+      } catch (genErr) {
+        console.error(`[CloudflareImage] Failed for image ${i + 1}, keeping original:`, genErr?.message || genErr);
+      }
+    }
+
     const addedImages = [];
 
     try {
-      // ✅ Add images directly to the product's images array
+      // ✅ Add images directly to the product's images array, grouping by color
+      // and storing filenames in `coloredImages` (array) to match the schema.
       for (let i = 0; i < colorImages.length; i++) {
-        const imageObj = {
-          colorName: colorNames[i].trim(),
-          coloredImage: colorImages[i].filename,
-        };
-        product.images.push(imageObj);
-        addedImages.push(imageObj);
-        console.log(`✅ Added: ${colorNames[i]} (${colorImages[i].filename})`);
+        const colorName = colorNames[i].trim();
+        const filename = colorImages[i].filename;
+        const existing = product.images.find((img) => img.colorName === colorName);
+
+        if (existing) {
+          const current = Array.isArray(existing.coloredImages)
+            ? existing.coloredImages
+            : existing.coloredImage
+            ? [existing.coloredImage]
+            : [];
+          current.push(filename);
+          existing.coloredImages = current;
+          // Keep legacy field in sync for older readers.
+          existing.coloredImage = current[0];
+        } else {
+          product.images.push({
+            colorName,
+            coloredImages: [filename],
+          });
+        }
+
+        addedImages.push({ colorName, coloredImage: filename });
+        console.log(`✅ Added: ${colorName} (${filename})`);
       }
+
+      product.markModified('images');
 
       // Save the updated product
       await product.save();
@@ -1907,7 +2375,8 @@ exports.getHotSellingProducts = async (req, res, next) => {
       .populate("category")
       .populate("subCategory")
       .populate("nestedSubCategory")
-      .sort({ createdAt: -1 });
+      .sort({ updatedAt: -1, createdAt: -1 })
+      .limit(1);
 
     res.status(200).json({
       message: "Successfully retrieved hot selling products",
@@ -1945,6 +2414,7 @@ exports.addToHotSelling = async (req, res, next) => {
 
     // Update product
     product.isHotSelling = true;
+    await Product.updateMany({ _id: { $ne: product._id }, isHotSelling: true }, { $set: { isHotSelling: false } });
     await product.save();
 
     res.status(200).json({
@@ -2011,11 +2481,17 @@ exports.bulkUpdateHotSelling = async (req, res, next) => {
       });
     }
 
-    // Update multiple products
-    const result = await Product.updateMany(
-      { _id: { $in: productIds } },
-      { $set: { isHotSelling: isHotSelling } }
-    );
+    let result;
+    if (isHotSelling) {
+      const selectedId = productIds[0];
+      await Product.updateMany({ isHotSelling: true }, { $set: { isHotSelling: false } });
+      result = await Product.updateOne({ _id: selectedId }, { $set: { isHotSelling: true } });
+    } else {
+      result = await Product.updateMany(
+        { _id: { $in: productIds } },
+        { $set: { isHotSelling: false } }
+      );
+    }
 
     res.status(200).json({
       message: `Successfully updated ${result.modifiedCount} product(s)`,

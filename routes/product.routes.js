@@ -60,6 +60,7 @@ const express = require("express");
 const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
+const { authenticate, requireAdmin } = require("../auth");
 
 const router = express.Router();
 
@@ -139,6 +140,78 @@ const uploadVariant = multer({
   },
 });
 
+// Product-detail generation only needs the bytes in memory: the image is sent
+// to Gemini for analysis and never written to disk.
+const uploadProductDetailsImage = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024,
+    files: 1,
+  },
+  fileFilter: (req, file, cb) => {
+    if (isAllowedImage(file.mimetype)) return cb(null, true);
+    return cb(
+      new Error(`Image type not supported: ${file.mimetype || "unknown"}`)
+    );
+  },
+}).single("image");
+
+const singleProductDetailsImage = (req, res, next) => {
+  uploadProductDetailsImage(req, res, (error) => {
+    if (!error) return next();
+
+    if (error.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({
+        success: false,
+        message: "Product images must be smaller than 10 MB.",
+        code: "AI_DETAILS_IMAGE_TOO_LARGE",
+      });
+    }
+
+    return res.status(400).json({
+      success: false,
+      message: error.message || "Only JPG, PNG, GIF, and WEBP images are supported.",
+      code: "AI_DETAILS_INVALID_IMAGE",
+    });
+  });
+};
+
+// Variant image previews use the same in-memory upload handling as details
+// generation: the source photo never needs to be persisted.
+const uploadProductPreviewImage = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024,
+    files: 1,
+  },
+  fileFilter: (req, file, cb) => {
+    if (isAllowedImage(file.mimetype)) return cb(null, true);
+    return cb(
+      new Error(`Image type not supported: ${file.mimetype || "unknown"}`)
+    );
+  },
+}).single("image");
+
+const singleProductPreviewImage = (req, res, next) => {
+  uploadProductPreviewImage(req, res, (error) => {
+    if (!error) return next();
+
+    if (error.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({
+        success: false,
+        message: "Product images must be smaller than 10 MB.",
+        code: "AI_IMAGE_TOO_LARGE",
+      });
+    }
+
+    return res.status(400).json({
+      success: false,
+      message: error.message || "Only JPG, PNG, GIF, and WEBP images are supported.",
+      code: "AI_IMAGE_INVALID_IMAGE",
+    });
+  });
+};
+
 // ✅ Configure field handlers for different endpoints
 const cpUploadProductVideo = uploadProducts.any();
 
@@ -163,6 +236,8 @@ const {
   bulkUpdateHotSelling,
   bulkUpdateProductCategory,
   bulkUpdateProductSizes,
+  generateProductDetails,
+  generateProductImageVariant,
 } = require("../controllers/product.controller");
 
 // =====================================
@@ -172,6 +247,22 @@ const {
 // Product CRUD
 router.route("/product").get(getAllProduct);
 router.route("/product/new").post(cpUploadProductVideo, optimizeUploadedImages, createProduct);
+// Admin-only because each request calls a paid Gemini vision model.
+router.post(
+  "/product/generate-details",
+  authenticate,
+  requireAdmin,
+  singleProductDetailsImage,
+  generateProductDetails
+);
+// Admin-only: generates a preview image for one colour variant.
+router.post(
+  "/product/generate-image",
+  authenticate,
+  requireAdmin,
+  singleProductPreviewImage,
+  generateProductImageVariant
+);
 // Declared before "/product/:productId" on purpose: Express matches in
 // declaration order, so a param route registered first would swallow the
 // literal "bulk-category" segment and try to look up a product by that name.

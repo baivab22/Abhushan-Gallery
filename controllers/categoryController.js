@@ -1,15 +1,50 @@
 const Category = require("../modals/category.modal");
 
+const parseDiscountPercentage = (value) => {
+  if (value === undefined || value === null || value === "") return undefined;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) return NaN;
+  return parsed;
+};
+
+const parseDefaultPrompt = (value) => {
+  if (value === undefined || value === null) return undefined;
+  return String(value);
+};
+
+// Three independent prompts: product name, product description and image
+// generation. Only fields present in the request are returned so updates do
+// not clear prompts the admin did not touch.
+const PROMPT_FIELDS = ["namePrompt", "descriptionPrompt", "imagePrompt"];
+const parsePromptFields = (body = {}) => {
+  const prompts = {};
+  PROMPT_FIELDS.forEach((field) => {
+    if (body[field] !== undefined) {
+      prompts[field] = body[field] === null ? "" : String(body[field]);
+    }
+  });
+  return prompts;
+};
+
 exports.createCategory = async (req, res, next) => {
   try {
     const { name, subCategories } = req.body;
 
     const image = req.file ? req.file.path : null;
+    const discountPercentage = parseDiscountPercentage(req.body.discountPercentage);
+    if (Number.isNaN(discountPercentage)) {
+      return res.status(400).json({ message: "Discount percentage must be between 0 and 100" });
+    }
+    const defaultPrompt = parseDefaultPrompt(req.body.defaultPrompt);
+    const prompts = parsePromptFields(req.body);
 
     const categoryData = new Category.Category({
       name,
       subCategories,
       image,
+      ...(discountPercentage !== undefined ? { discountPercentage } : {}),
+      ...(defaultPrompt !== undefined ? { defaultPrompt } : {}),
+      ...prompts,
     });
     console.log(categoryData, "categoryData value");
 
@@ -28,6 +63,12 @@ exports.updateCategory = async (req, res, next) => {
     const { name, subCategories } = req.body;
     const { categoryId } = req.params;
     const image = req.file ? req.file.path : undefined;
+    const discountPercentage = parseDiscountPercentage(req.body.discountPercentage);
+    if (Number.isNaN(discountPercentage)) {
+      return res.status(400).json({ message: "Discount percentage must be between 0 and 100" });
+    }
+    const defaultPrompt = parseDefaultPrompt(req.body.defaultPrompt);
+    const prompts = parsePromptFields(req.body);
 
     // Check if category exists
     const existingCategory = await Category.Category.findById(categoryId);
@@ -66,6 +107,16 @@ exports.updateCategory = async (req, res, next) => {
     if (image) {
       updatePayload.image = image;
     }
+
+    if (discountPercentage !== undefined) {
+      updatePayload.discountPercentage = discountPercentage;
+    }
+
+    if (defaultPrompt !== undefined) {
+      updatePayload.defaultPrompt = defaultPrompt;
+    }
+
+    Object.assign(updatePayload, prompts);
 
     // If no fields to update, return early
     if (Object.keys(updatePayload).length === 0) {
@@ -176,7 +227,15 @@ exports.addSubCategoryToCategory = async (req, res, next) => {
 
 exports.createSubCategory = async (req, res, next) => {
   try {
-    const subCategoryData = new Category.SubCategory(req.body);
+    const discountPercentage = parseDiscountPercentage(req.body.discountPercentage);
+    if (Number.isNaN(discountPercentage)) {
+      return res.status(400).json({ message: "Discount percentage must be between 0 and 100" });
+    }
+    const defaultPrompt = parseDefaultPrompt(req.body.defaultPrompt);
+    const payload = { ...req.body };
+    if (discountPercentage !== undefined) payload.discountPercentage = discountPercentage;
+    if (defaultPrompt !== undefined) payload.defaultPrompt = defaultPrompt;
+    const subCategoryData = new Category.SubCategory(payload);
     const createSubCategoryData = await subCategoryData.save();
     res.status(201).json({
       message: "success fully create subcategories",
@@ -206,11 +265,20 @@ exports.deleteSubCategory = async (req, res, next) => {
 
 exports.updateSubCategory = async (req, res, next) => {
   try {
+    const discountPercentage = parseDiscountPercentage(req.body.discountPercentage);
+    if (Number.isNaN(discountPercentage)) {
+      return res.status(400).json({ message: "Discount percentage must be between 0 and 100" });
+    }
+    const defaultPrompt = parseDefaultPrompt(req.body.defaultPrompt);
+    const payload = { ...req.body };
+    if (discountPercentage !== undefined) payload.discountPercentage = discountPercentage;
+    if (defaultPrompt !== undefined) payload.defaultPrompt = defaultPrompt;
     const udpateSubCategoryData = await Category.SubCategory.findOneAndUpdate(
       { _id: req.params.subCategoryId },
-      { $set: req.body },
+      { $set: payload },
       {
         new: true,
+        runValidators: true,
       }
     );
 
@@ -281,7 +349,15 @@ exports.getSubCategoryDetailsById = async (req, res, next) => {
 // Create nested subcategory
 exports.createNestedSubCategory = async (req, res, next) => {
   try {
-    const nestedSubCategoryData = new Category.SubCategoryNested(req.body);
+    const discountPercentage = parseDiscountPercentage(req.body.discountPercentage);
+    if (Number.isNaN(discountPercentage)) {
+      return res.status(400).json({ message: "Discount percentage must be between 0 and 100" });
+    }
+    const defaultPrompt = parseDefaultPrompt(req.body.defaultPrompt);
+    const payload = { ...req.body };
+    if (discountPercentage !== undefined) payload.discountPercentage = discountPercentage;
+    if (defaultPrompt !== undefined) payload.defaultPrompt = defaultPrompt;
+    const nestedSubCategoryData = new Category.SubCategoryNested(payload);
     const createdNested = await nestedSubCategoryData.save();
     res.status(201).json({
       message: "Successfully created nested subcategory",
@@ -315,10 +391,18 @@ exports.addNestedSubCategoryToSubCategory = async (req, res, next) => {
 // Update nested subcategory
 exports.updateNestedSubCategory = async (req, res, next) => {
   try {
+    const discountPercentage = parseDiscountPercentage(req.body.discountPercentage);
+    if (Number.isNaN(discountPercentage)) {
+      return res.status(400).json({ message: "Discount percentage must be between 0 and 100" });
+    }
+    const defaultPrompt = parseDefaultPrompt(req.body.defaultPrompt);
+    const payload = { ...req.body };
+    if (discountPercentage !== undefined) payload.discountPercentage = discountPercentage;
+    if (defaultPrompt !== undefined) payload.defaultPrompt = defaultPrompt;
     const updatedNested = await Category.SubCategoryNested.findByIdAndUpdate(
       req.params.nestedSubCategoryId,
-      req.body,
-      { new: true }
+      payload,
+      { new: true, runValidators: true }
     );
 
     res.status(201).json({

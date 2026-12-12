@@ -8,3 +8,14 @@ node_modules
 .env.social
 .env.*
 !.env.example
+
+# Secrets / credentials (never commit)
+config/google-*-service-account.json
+config/*service-account*.json
+*service-account*.json
+google-credentials.json
+
+# Google service account keys
+*-firebase-adminsdk-*.json
+ornate-grail-*-*.json
+*service-account*.json

@@ -30,6 +30,7 @@ const messagingRouter = require('./routes/messagingRoutes');
 const restockNotificationRouter = require('./routes/restockNotification.routes');
 const visitorAnalyticsRouter = require('./routes/visitorAnalytics.routes');
 const visualSearchRouter = require('./routes/visualSearch.routes');
+const sheetProductRouter = require('./routes/sheetProduct.routes');
 const { startHolidayModeSchedulers } = require('./schedulers/holidayMode.scheduler');
 const { startFlashSaleSchedulers } = require('./schedulers/flashSale.scheduler');
 const {
@@ -111,6 +112,7 @@ app.use('/api', messagingRouter);
 app.use('/api', restockNotificationRouter);
 app.use('/api', visitorAnalyticsRouter);
 app.use('/api', visualSearchRouter);
+app.use('/api', sheetProductRouter);
 
 app.use('/api/scan', require('./routes/scanRoutes'));
 

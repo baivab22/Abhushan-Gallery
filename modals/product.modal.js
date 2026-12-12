@@ -19,9 +19,32 @@ const productSchema = new mongoose.Schema(
     name: {
       type: String,
     },
+
+    sku: {
+      type: String,
+      trim: true,
+      default: "",
+    },
     
     description: {
       type: String,
+    },
+
+    prompt: {
+      type: String,
+      default: "",
+    },
+
+    // AI prompts copied from the selected category hierarchy (and editable per
+    // product). Stored so a re-opened product keeps the admin's customisations.
+    namePrompt: {
+      type: String,
+      default: "",
+    },
+
+    descriptionPrompt: {
+      type: String,
+      default: "",
     },
     
     price: {
@@ -31,6 +54,7 @@ const productSchema = new mongoose.Schema(
     stockQuantity: {
       type: Number,
       required: true,
+      default: 5,
     },
     
     isBestSelling: {
@@ -79,6 +103,11 @@ const productSchema = new mongoose.Schema(
     
     images: [{
       colorName: String,
+      stockQuantity: {
+        type: Number,
+        default: 5,
+        min: 0,
+      },
       coloredImages: {
         type: [String],
         required: true,
