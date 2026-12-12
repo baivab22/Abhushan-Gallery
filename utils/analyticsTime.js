@@ -24,7 +24,9 @@ const BUSINESS_TZ = process.env.ANALYTICS_TIMEZONE || "Asia/Kathmandu";
 const DAY_WINDOW = {ms: DAY, alignToDay: true, bucket: "hour", calendarDay: true};
 
 const RANGES = {
-  hour: {ms: HOUR, alignToDay: true, bucket: "minute"},
+  // Last 1 Hour is a rolling window; aligning its start to local midnight
+  // makes it return the same events as the day range.
+  hour: {ms: HOUR, alignToDay: false, bucket: "minute"},
   day: DAY_WINDOW,
   today: DAY_WINDOW,
   week: {ms: 7 * DAY, alignToDay: true, bucket: "day"},
